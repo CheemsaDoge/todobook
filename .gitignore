@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+.vite/
+*.log
+*.err
+*.out
+*.tsbuildinfo
+apps/ui/dist/
+apps/desktop-shell/dist/
+data/
+release/
+Thumbs.db
+.DS_Store

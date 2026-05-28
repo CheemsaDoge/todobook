@@ -1,4 +1,4 @@
-import type { AppSnapshot, LaunchContext, TaskItem, TodoBook } from '@todobook/core';
+import type { AppSnapshot, LaunchContext, TaskItem, TodoBook, UpdateStatus } from '@todobook/core';
 
 declare global {
   interface Window {
@@ -15,6 +15,16 @@ declare global {
       importBundle(): Promise<AppSnapshot | null>;
       copyText(text: string): Promise<void>;
       copyTask(task: TaskItem): Promise<void>;
+      setLaunchAtLogin(enabled: boolean): Promise<AppSnapshot>;
+      setUpdatePreferences(preferences: {
+        autoCheckUpdates: boolean;
+        autoInstallUpdates: boolean;
+        updateManifestUrl: string;
+      }): Promise<AppSnapshot>;
+      getUpdateStatus(): Promise<UpdateStatus>;
+      checkForUpdates(): Promise<UpdateStatus>;
+      installUpdate(): Promise<UpdateStatus>;
+      onUpdateStatus(callback: (status: UpdateStatus) => void): () => void;
       showManager(): Promise<void>;
       hideManager?(): Promise<void>;
       showBook(bookId: string): Promise<AppSnapshot>;

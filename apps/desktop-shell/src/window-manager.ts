@@ -10,18 +10,28 @@ import {
   screen
 } from 'electron';
 import {
-  clampOpacity,
   createDefaultBook,
   detectDockEdge,
   formatTaskForClipboard,
   getClosestDockEdge,
   getCollapsedBounds,
   getExpandedBounds,
+  getHandleInteractionBounds as getCoreHandleInteractionBounds,
+  getHandleWindowBounds as getCoreHandleWindowBounds,
   inflateRect,
-  pointInsideRect
+  pointInsideRect,
+  resolveHandleTrackThickness,
+  resolveHandleTriggerDistance,
+  resolveHandleVisibleThickness
 } from '@todobook/core';
-import type { AppSnapshot, LaunchContext, TaskItem, TodoBook, WindowKind } from '@todobook/core';
+import type { AppSnapshot, LaunchContext, TaskItem, TodoBook, UpdateStatus, WindowKind } from '@todobook/core';
 import { SnapshotRepository } from './repository';
+import {
+  getExpandedDockHoverDecision,
+  getDockDetectionThreshold,
+  hasActiveDockRuntimeCandidate,
+  shouldClearDockRuntimeState
+} from './dock-runtime';
 
 interface WindowManagerOptions {
   repository: SnapshotRepository;
@@ -31,19 +41,40 @@ interface WindowManagerOptions {
   trayIconPath: string;
 }
 
+interface BootstrapOptions {
+  showManagerOnStartup: boolean;
+}
+
 interface BookWindowPair {
   book: BrowserWindow;
   handle: BrowserWindow;
 }
 
+interface DockRuntimeState {
+  liveBounds: Electron.Rectangle;
+  settledDockEdge: NonNullable<TodoBook['windowState']['dockEdge']> | null;
+  settledExpandedBounds: Electron.Rectangle | null;
+  visibleHandleBounds: Electron.Rectangle | null;
+  handleWindowBounds: Electron.Rectangle | null;
+  visualState: 'expanded' | 'collapsed';
+  interactionUntil: number;
+  collapseTimer: NodeJS.Timeout | null;
+  settleTimer: NodeJS.Timeout | null;
+}
+
 type SyncReason = 'passive' | 'focus' | 'hover';
 
-const HANDLE_HIT_THICKNESS = 28;
 const HANDLE_HIT_LENGTH_PADDING = 24;
+const HANDLE_REVEAL_STICKY_MS = 280;
+const WINDOW_DOCK_SETTLE_MS = 180;
+const WINDOW_DOCK_SETTLE_RETRY_MS = 64;
+const WINDOW_DOCK_INTERACTION_DEBOUNCE_MS = 320;
 const MANAGER_MIN_WIDTH = 760;
 const MANAGER_MIN_HEIGHT = 520;
 const BOOK_MIN_WIDTH = 320;
 const BOOK_MIN_HEIGHT = 360;
+const BOOK_TOP_LEVEL = 'floating';
+const HANDLE_TOP_LEVEL = 'pop-up-menu';
 
 export class WindowManager {
   private readonly repository: SnapshotRepository;
@@ -54,7 +85,8 @@ export class WindowManager {
   private managerWindow: BrowserWindow | null = null;
   private tray: Tray | null = null;
   private readonly bookWindows = new Map<string, BookWindowPair>();
-  private readonly pendingCollapseTimers = new Map<string, NodeJS.Timeout>();
+  private readonly dockRuntimeStates = new Map<string, DockRuntimeState>();
+  private readonly hoverStickyUntil = new Map<string, number>();
   private readonly boundsWriteLock = new Set<string>();
   private readonly forceClosingBookIds = new Set<string>();
   private isQuitting = false;
@@ -67,14 +99,19 @@ export class WindowManager {
     this.trayIconPath = options.trayIconPath;
   }
 
-  async bootstrap(snapshot: AppSnapshot): Promise<void> {
+  async bootstrap(snapshot: AppSnapshot, options: BootstrapOptions): Promise<void> {
     this.createTray();
     this.managerWindow = this.createManagerWindow(snapshot);
-    this.managerWindow.hide();
 
     for (const book of snapshot.books.filter((candidate) => candidate.windowState.isOpen)) {
       this.createBookWindows(book);
       this.syncWindow(book, 'passive');
+    }
+
+    if (options.showManagerOnStartup) {
+      this.showManager();
+    } else {
+      this.managerWindow.hide();
     }
 
     setInterval(() => this.tickDockedWindows(), 150);
@@ -118,8 +155,9 @@ export class WindowManager {
   }
 
   async saveBook(book: TodoBook): Promise<AppSnapshot> {
-    const snapshot = await this.repository.upsertBook(book);
-    this.syncWindow(book, 'passive');
+    const hydratedBook = this.hydrateBookWindowState(book);
+    const snapshot = await this.repository.upsertBook(hydratedBook);
+    this.syncWindow(hydratedBook, 'passive');
     this.broadcast(snapshot);
     return snapshot;
   }
@@ -134,6 +172,14 @@ export class WindowManager {
   async replaceSnapshot(snapshot: AppSnapshot): Promise<AppSnapshot> {
     const next = await this.repository.replaceSnapshot(snapshot);
     this.syncAllWindows(next);
+    this.broadcast(next);
+    return next;
+  }
+
+  async setLaunchAtLogin(enabled: boolean): Promise<AppSnapshot> {
+    const snapshot = this.repository.getSnapshot();
+    snapshot.preferences.launchAtLogin = enabled;
+    const next = await this.repository.replaceSnapshot(snapshot);
     this.broadcast(next);
     return next;
   }
@@ -226,7 +272,7 @@ export class WindowManager {
       return snapshot;
     }
 
-    this.clearCollapseTimer(bookId);
+    this.clearDockRuntimeState(bookId);
     book.windowState.isOpen = false;
     book.windowState.collapsed = false;
     book.updatedAt = new Date().toISOString();
@@ -252,39 +298,76 @@ export class WindowManager {
       book.windowState.collapsed = false;
       book.windowState.bounds = expandedBounds;
       book.windowState.lastExpandedBounds = expandedBounds;
-      book.windowState.lastHandleBounds = getCollapsedBounds(expandedBounds, workArea, dockEdge, {
-        gap: book.behavior.expandedGap,
-        peekThickness: book.behavior.edgePeekThickness,
-        handleLength: book.behavior.handleLength
-      });
+      book.windowState.lastHandleBounds = this.getVisibleHandleBounds(book, expandedBounds, workArea);
     }, 'focus');
   }
 
   async revealBookFromHandle(bookId: string): Promise<AppSnapshot> {
     this.clearCollapseTimer(bookId);
+    this.hoverStickyUntil.set(bookId, Date.now() + HANDLE_REVEAL_STICKY_MS);
     const snapshot = this.repository.getSnapshot();
     const current = snapshot.books.find((candidate) => candidate.id === bookId);
-    if (!current || !current.windowState.isOpen || !current.windowState.collapsed) {
+    const pair = current ? this.bookWindows.get(bookId) : null;
+    const runtime = current ? this.dockRuntimeStates.get(bookId) : null;
+    const runtimeVisualState = runtime?.visualState ?? (current?.windowState.collapsed ? 'collapsed' : 'expanded');
+    if (!current || !pair || !current.windowState.isOpen || runtimeVisualState === 'expanded') {
       return snapshot;
     }
 
-    return this.patchBook(bookId, (book) => {
-      const lastExpandedBounds = this.normalizeBookBounds(book.windowState.lastExpandedBounds);
-      const workArea = screen.getDisplayMatching(lastExpandedBounds).workArea;
-      const dockEdge = book.windowState.dockEdge ?? getClosestDockEdge(book.windowState.lastExpandedBounds, workArea);
-      const expandedBounds = this.getExpandedBookBounds(
-        lastExpandedBounds,
-        workArea,
-        dockEdge,
-        book.behavior.expandedGap
-      );
+    const lastExpandedBounds = this.normalizeBookBounds(runtime?.settledExpandedBounds ?? current.windowState.lastExpandedBounds);
+    const workArea = screen.getDisplayMatching(lastExpandedBounds).workArea;
+    const dockEdge = runtime?.settledDockEdge ?? current.windowState.dockEdge ?? getClosestDockEdge(lastExpandedBounds, workArea);
+    const expandedBounds = this.getExpandedBookBounds(
+      lastExpandedBounds,
+      workArea,
+      dockEdge,
+      current.behavior.expandedGap
+    );
+    const nextRuntime = this.getOrCreateDockRuntimeState(bookId, expandedBounds);
+    nextRuntime.settledDockEdge = dockEdge;
+    nextRuntime.settledExpandedBounds = expandedBounds;
+    nextRuntime.visibleHandleBounds = this.getVisibleHandleBounds(
+      {
+        ...current,
+        windowState: {
+          ...current.windowState,
+          dockEdge
+        }
+      },
+      expandedBounds,
+      workArea
+    );
+    nextRuntime.handleWindowBounds = this.getHandleWindowBounds(
+      {
+        ...current,
+        windowState: {
+          ...current.windowState,
+          dockEdge
+        }
+      },
+      nextRuntime.visibleHandleBounds,
+      workArea
+    );
+    nextRuntime.visualState = 'expanded';
+    nextRuntime.interactionUntil = Date.now() + WINDOW_DOCK_INTERACTION_DEBOUNCE_MS;
+    this.applyWindowBounds(bookId, pair.book, expandedBounds);
+    if (pair.handle.isVisible()) {
+      pair.handle.hide();
+    }
+    this.showWindow(pair.book, false);
+    this.refreshVisibleWindowZOrder(current, pair, 'book');
+    this.logDockEvent(bookId, 'reveal-runtime-expanded', {
+      dockEdge,
+      expandedBounds
+    });
 
+    return this.patchBook(bookId, (book) => {
       book.windowState.dockEdge = dockEdge;
       book.windowState.isOpen = true;
       book.windowState.collapsed = false;
       book.windowState.bounds = expandedBounds;
       book.windowState.lastExpandedBounds = expandedBounds;
-      book.windowState.lastHandleBounds = this.getVisibleHandleBounds(book, expandedBounds, workArea);
+      book.windowState.lastHandleBounds = nextRuntime.visibleHandleBounds;
     }, 'hover');
   }
 
@@ -381,20 +464,21 @@ export class WindowManager {
     });
 
     const workArea = screen.getDisplayMatching(initialExpandedBounds).workArea;
-    const handleBounds = book.windowState.lastHandleBounds ??
+    const visibleHandleBounds = book.windowState.lastHandleBounds ??
       (book.windowState.dockEdge
         ? this.getVisibleHandleBounds(book, initialExpandedBounds, workArea)
         : {
             x: initialExpandedBounds.x,
             y: initialExpandedBounds.y,
-            width: book.behavior.edgePeekThickness,
+            width: this.getVisibleHandleThickness(book),
             height: book.behavior.handleLength
           });
+    const handleWindowBounds = this.getHandleWindowBounds(book, visibleHandleBounds, workArea);
     const handleWindow = new BrowserWindow({
-      x: handleBounds.x,
-      y: handleBounds.y,
-      width: handleBounds.width,
-      height: handleBounds.height,
+      x: handleWindowBounds.x,
+      y: handleWindowBounds.y,
+      width: handleWindowBounds.width,
+      height: handleWindowBounds.height,
       frame: false,
       transparent: true,
       resizable: false,
@@ -410,7 +494,6 @@ export class WindowManager {
       }
     });
 
-    bookWindow.setOpacity(clampOpacity(book.appearance.opacity));
     bookWindow.on('move', () => void this.persistBookWindow(book.id, bookWindow));
     bookWindow.on('resize', () => void this.persistBookWindow(book.id, bookWindow));
     bookWindow.on('close', (event) => {
@@ -483,33 +566,16 @@ export class WindowManager {
       return;
     }
 
-    const snapshot = this.repository.getSnapshot();
-    const book = snapshot.books.find((candidate) => candidate.id === bookId);
-    if (!book) {
-      return;
-    }
-
-    const bounds = this.normalizeBookBounds(window.getBounds());
-    const workArea = screen.getDisplayMatching(bounds).workArea;
-    const dockEdge = detectDockEdge(bounds, workArea);
-    const expandedBounds = this.getExpandedBookBounds(bounds, workArea, dockEdge, book.behavior.expandedGap);
-
-    book.windowState.bounds = expandedBounds;
-    book.windowState.lastExpandedBounds = expandedBounds;
-    book.windowState.lastHandleBounds = dockEdge
-      ? getCollapsedBounds(expandedBounds, workArea, dockEdge, {
-          gap: book.behavior.expandedGap,
-          peekThickness: book.behavior.edgePeekThickness,
-          handleLength: book.behavior.handleLength
-        })
-      : null;
-    book.windowState.dockEdge = dockEdge;
-    book.windowState.collapsed = false;
-    book.windowState.isOpen = true;
-    book.updatedAt = new Date().toISOString();
-
-    const next = await this.repository.upsertBook(book);
-    this.broadcast(next);
+    const liveBounds = this.normalizeBookBounds(window.getBounds());
+    const runtime = this.getOrCreateDockRuntimeState(bookId, liveBounds);
+    this.clearCollapseTimer(bookId);
+    this.hoverStickyUntil.delete(bookId);
+    runtime.interactionUntil = Date.now() + WINDOW_DOCK_INTERACTION_DEBOUNCE_MS;
+    this.logDockEvent(bookId, 'persist-window', {
+      liveBounds,
+      interactionUntil: runtime.interactionUntil
+    });
+    this.scheduleDockSettle(bookId, window);
   }
 
   private syncAllWindows(snapshot: AppSnapshot, reason: SyncReason = 'passive'): void {
@@ -538,9 +604,7 @@ export class WindowManager {
     }
 
     const pair = this.createBookWindows(book);
-    pair.book.setAlwaysOnTop(book.appearance.alwaysOnTop);
-    pair.book.setOpacity(clampOpacity(book.appearance.opacity));
-    pair.handle.setAlwaysOnTop(true);
+    this.syncWindowZOrder(pair, book.appearance.alwaysOnTop);
 
     const anchorBounds = this.normalizeBookBounds(book.windowState.lastExpandedBounds);
     const workArea = screen.getDisplayMatching(anchorBounds).workArea;
@@ -550,14 +614,27 @@ export class WindowManager {
       book.windowState.dockEdge,
       book.behavior.expandedGap
     );
+    const runtime = this.getOrCreateDockRuntimeState(book.id, expandedBounds);
+    runtime.liveBounds = expandedBounds;
+    runtime.settledDockEdge = book.windowState.dockEdge;
+    runtime.settledExpandedBounds = book.windowState.dockEdge ? expandedBounds : null;
+    runtime.visibleHandleBounds = book.windowState.dockEdge
+      ? this.getVisibleHandleBounds(book, expandedBounds, workArea)
+      : null;
+    runtime.handleWindowBounds =
+      book.windowState.dockEdge && runtime.visibleHandleBounds
+        ? this.getHandleWindowBounds(book, runtime.visibleHandleBounds, workArea)
+        : null;
+    runtime.visualState = book.windowState.collapsed && book.windowState.dockEdge ? 'collapsed' : 'expanded';
 
     if (book.windowState.collapsed && book.windowState.dockEdge) {
-      const handleBounds = this.getVisibleHandleBounds(book, expandedBounds, workArea);
-      this.applyWindowBounds(book.id, pair.handle, handleBounds);
+      const handleWindowBounds = runtime.handleWindowBounds ?? this.getHandleWindowBounds(book, runtime.visibleHandleBounds!, workArea);
+      this.applyWindowBounds(book.id, pair.handle, handleWindowBounds);
       if (pair.book.isVisible()) {
         pair.book.hide();
       }
       this.showWindow(pair.handle, false);
+      this.refreshVisibleWindowZOrder(book, pair, 'handle');
       return;
     }
 
@@ -566,6 +643,7 @@ export class WindowManager {
       pair.handle.hide();
     }
     this.showWindow(pair.book, reason === 'focus');
+    this.refreshVisibleWindowZOrder(book, pair, 'book');
   }
 
   private applyWindowBounds(bookId: string, window: BrowserWindow, bounds: Electron.Rectangle): void {
@@ -586,12 +664,19 @@ export class WindowManager {
     }
   }
 
+  private syncWindowZOrder(pair: BookWindowPair, alwaysOnTop: boolean): void {
+    pair.book.setAlwaysOnTop(alwaysOnTop, process.platform === 'win32' ? BOOK_TOP_LEVEL : 'normal');
+    pair.handle.setAlwaysOnTop(true, process.platform === 'win32' ? HANDLE_TOP_LEVEL : 'normal');
+  }
+
   private tickDockedWindows(): void {
     const snapshot = this.repository.getSnapshot();
     const cursor = screen.getCursorScreenPoint();
+    const now = Date.now();
 
     for (const book of snapshot.books) {
-      if (!book.windowState.isOpen || !book.windowState.dockEdge) {
+      if (!book.windowState.isOpen) {
+        this.clearDockRuntimeState(book.id);
         continue;
       }
 
@@ -600,62 +685,281 @@ export class WindowManager {
         continue;
       }
 
-      const workArea = screen.getDisplayMatching(book.windowState.lastExpandedBounds).workArea;
+      const snapshotExpandedBounds = this.normalizeBookBounds(book.windowState.lastExpandedBounds);
+      const existingRuntime = this.dockRuntimeStates.get(book.id);
+      const runtimeVisualState = existingRuntime?.visualState ?? (book.windowState.collapsed ? 'collapsed' : 'expanded');
+      const liveBookBounds = runtimeVisualState === 'collapsed'
+        ? existingRuntime?.settledExpandedBounds ?? snapshotExpandedBounds
+        : pair.book.isDestroyed()
+          ? snapshotExpandedBounds
+          : this.normalizeBookBounds(pair.book.getBounds());
+      const workArea = screen.getDisplayMatching(liveBookBounds).workArea;
+      const dockDetectionThreshold = getDockDetectionThreshold(book.behavior.expandedGap);
+      const liveDockEdge = runtimeVisualState === 'collapsed'
+        ? existingRuntime?.settledDockEdge ?? book.windowState.dockEdge ?? detectDockEdge(snapshotExpandedBounds, workArea, dockDetectionThreshold)
+        : detectDockEdge(liveBookBounds, workArea, dockDetectionThreshold);
+
+      const lifecycleState = {
+        isOpen: true,
+        collapsed: runtimeVisualState === 'collapsed',
+        liveDockEdge,
+        settledDockEdge: existingRuntime?.settledDockEdge ?? null,
+        hasSettleTimer: Boolean(existingRuntime?.settleTimer),
+        hasCollapseTimer: Boolean(existingRuntime?.collapseTimer)
+      };
+      if (shouldClearDockRuntimeState(lifecycleState)) {
+        if (existingRuntime) {
+          this.logDockEvent(book.id, 'runtime-cleared', {
+            reason: 'no-active-runtime-or-live-dock',
+            liveBookBounds
+          });
+        }
+        this.clearDockRuntimeState(book.id);
+        continue;
+      }
+      if (!hasActiveDockRuntimeCandidate(lifecycleState)) {
+        continue;
+      }
+
+      const runtime = this.getOrCreateDockRuntimeState(book.id, liveBookBounds);
+      runtime.liveBounds = liveBookBounds;
+      const effectiveDockEdge = liveDockEdge ?? runtime.settledDockEdge ?? book.windowState.dockEdge;
+      if (!effectiveDockEdge) {
+        this.logDockEvent(book.id, 'tick-waiting-for-settle', {
+          liveBookBounds,
+          hasSettleTimer: Boolean(runtime.settleTimer)
+        });
+        continue;
+      }
+
+      const liveBook = {
+        ...book,
+        windowState: {
+          ...book.windowState,
+          dockEdge: effectiveDockEdge
+        }
+      } satisfies TodoBook;
       const expandedBounds = this.getExpandedBookBounds(
-        book.windowState.lastExpandedBounds,
+        runtimeVisualState === 'collapsed' ? snapshotExpandedBounds : liveBookBounds,
         workArea,
-        book.windowState.dockEdge,
+        effectiveDockEdge,
         book.behavior.expandedGap
       );
-      const hoverZone = inflateRect(expandedBounds, 18);
+      runtime.settledDockEdge = effectiveDockEdge;
+      runtime.settledExpandedBounds = expandedBounds;
+      runtime.visibleHandleBounds = this.getVisibleHandleBounds(liveBook, expandedBounds, workArea);
+      runtime.handleWindowBounds = this.getHandleWindowBounds(liveBook, runtime.visibleHandleBounds, workArea);
+      const handleHoverBounds = this.getHandleHoverBounds(
+        liveBook,
+        runtime.visibleHandleBounds,
+        effectiveDockEdge,
+        workArea
+      );
+      const hoverZone = this.getExpandedHoverZone(expandedBounds, handleHoverBounds);
+      const stickyUntil = this.hoverStickyUntil.get(book.id) ?? 0;
+      const stickyActive = stickyUntil > now;
+      const interactionActive = runtime.interactionUntil > now;
 
-      if (book.windowState.collapsed) {
-        const handleBounds = this.getVisibleHandleBounds(book, expandedBounds, workArea);
-        const hoverBounds = this.getHandleHoverBounds(handleBounds, book.windowState.dockEdge, workArea);
-
-        if (pointInsideRect(cursor, hoverBounds)) {
+      if (runtimeVisualState === 'collapsed') {
+        if (pointInsideRect(cursor, handleHoverBounds)) {
+          this.hoverStickyUntil.set(book.id, now + HANDLE_REVEAL_STICKY_MS);
           void this.revealBookFromHandle(book.id);
+        } else if (!stickyActive) {
+          this.hoverStickyUntil.delete(book.id);
         }
         continue;
       }
 
-      if (pointInsideRect(cursor, hoverZone)) {
+      if (interactionActive) {
         this.clearCollapseTimer(book.id);
         continue;
       }
 
-      if (!this.pendingCollapseTimers.has(book.id)) {
-        const timer = setTimeout(() => {
+      const hoverDecision = getExpandedDockHoverDecision({
+        insideHoverZone: pointInsideRect(cursor, hoverZone),
+        insideHandleHover: pointInsideRect(cursor, handleHoverBounds),
+        stickyActive
+      });
+
+      if (hoverDecision.keepExpanded) {
+        this.clearCollapseTimer(book.id);
+        if (hoverDecision.refreshSticky) {
+          this.hoverStickyUntil.set(book.id, now + HANDLE_REVEAL_STICKY_MS);
+        }
+        continue;
+      }
+
+      this.hoverStickyUntil.delete(book.id);
+
+      if (!runtime.collapseTimer) {
+        runtime.collapseTimer = setTimeout(() => {
+          const latestRuntime = this.dockRuntimeStates.get(book.id);
+          if (!latestRuntime?.settledDockEdge || !latestRuntime.settledExpandedBounds || !latestRuntime.visibleHandleBounds) {
+            return;
+          }
+          const settledExpandedBounds = latestRuntime.settledExpandedBounds;
+          const visibleHandleBounds = latestRuntime.visibleHandleBounds;
+          const settledDockEdge = latestRuntime.settledDockEdge;
+          const latestPair = this.bookWindows.get(book.id);
+
+          this.logDockEvent(book.id, 'collapse-commit', {
+            settledDockEdge,
+            expandedBounds: settledExpandedBounds,
+            visibleHandleBounds
+          });
+          latestRuntime.visualState = 'collapsed';
+          latestRuntime.interactionUntil = 0;
+          if (latestPair && !latestPair.handle.isDestroyed()) {
+            const handleWindowBounds = latestRuntime.handleWindowBounds ?? this.getHandleWindowBounds(
+              {
+                ...book,
+                windowState: {
+                  ...book.windowState,
+                  dockEdge: settledDockEdge
+                }
+              },
+              visibleHandleBounds,
+              screen.getDisplayMatching(settledExpandedBounds).workArea
+            );
+            this.applyWindowBounds(book.id, latestPair.handle, handleWindowBounds);
+            if (!latestPair.book.isDestroyed() && latestPair.book.isVisible()) {
+              latestPair.book.hide();
+            }
+            this.showWindow(latestPair.handle, false);
+            this.refreshVisibleWindowZOrder(book, latestPair, 'handle');
+          }
           void this.patchBook(book.id, (draft) => {
             draft.windowState.collapsed = true;
-            draft.windowState.bounds = expandedBounds;
-            draft.windowState.lastExpandedBounds = expandedBounds;
-            draft.windowState.lastHandleBounds = getCollapsedBounds(
-              expandedBounds,
-              workArea,
-              draft.windowState.dockEdge ?? getClosestDockEdge(expandedBounds, workArea),
-              {
-                gap: draft.behavior.expandedGap,
-                peekThickness: draft.behavior.edgePeekThickness,
-                handleLength: draft.behavior.handleLength
-              }
-            );
+            draft.windowState.bounds = settledExpandedBounds;
+            draft.windowState.lastExpandedBounds = settledExpandedBounds;
+            draft.windowState.lastHandleBounds = visibleHandleBounds;
+            draft.windowState.dockEdge = settledDockEdge;
           }, 'passive').finally(() => {
-            this.pendingCollapseTimers.delete(book.id);
+            const nextRuntime = this.dockRuntimeStates.get(book.id);
+            if (nextRuntime) {
+              nextRuntime.collapseTimer = null;
+            }
+            this.hoverStickyUntil.delete(book.id);
           });
         }, book.behavior.autoHideDelayMs);
-
-        this.pendingCollapseTimers.set(book.id, timer);
+        this.logDockEvent(book.id, 'collapse-scheduled', {
+          autoHideDelayMs: book.behavior.autoHideDelayMs,
+          settledDockEdge: runtime.settledDockEdge,
+          expandedBounds: runtime.settledExpandedBounds
+        });
       }
     }
   }
 
   private clearCollapseTimer(bookId: string): void {
-    const pending = this.pendingCollapseTimers.get(bookId);
-    if (pending) {
-      clearTimeout(pending);
-      this.pendingCollapseTimers.delete(bookId);
+    const runtime = this.dockRuntimeStates.get(bookId);
+    if (runtime?.collapseTimer) {
+      clearTimeout(runtime.collapseTimer);
+      runtime.collapseTimer = null;
     }
+  }
+
+  private clearDockRuntimeState(bookId: string): void {
+    this.clearCollapseTimer(bookId);
+    this.clearDockSettleTimer(bookId);
+    this.hoverStickyUntil.delete(bookId);
+    this.dockRuntimeStates.delete(bookId);
+  }
+
+  private scheduleDockSettle(bookId: string, window: BrowserWindow, delayMs = WINDOW_DOCK_SETTLE_MS): void {
+    this.clearDockSettleTimer(bookId);
+    const runtime = this.getOrCreateDockRuntimeState(bookId, this.normalizeBookBounds(window.getBounds()));
+    runtime.settleTimer = setTimeout(() => {
+      void this.finalizeDockedPlacement(bookId, window);
+    }, delayMs);
+  }
+
+  private clearDockSettleTimer(bookId: string): void {
+    const runtime = this.dockRuntimeStates.get(bookId);
+    if (runtime?.settleTimer) {
+      clearTimeout(runtime.settleTimer);
+      runtime.settleTimer = null;
+    }
+  }
+
+  private async finalizeDockedPlacement(bookId: string, window: BrowserWindow): Promise<void> {
+    this.clearDockSettleTimer(bookId);
+    if (window.isDestroyed()) {
+      return;
+    }
+
+    if (this.boundsWriteLock.has(bookId)) {
+      this.logDockEvent(bookId, 'finalize-retry', {
+        reason: 'bounds-write-lock'
+      });
+      this.scheduleDockSettle(bookId, window, WINDOW_DOCK_SETTLE_RETRY_MS);
+      return;
+    }
+
+    const snapshot = this.repository.getSnapshot();
+    const book = snapshot.books.find((candidate) => candidate.id === bookId);
+    if (!book) {
+      return;
+    }
+
+    const bounds = this.normalizeBookBounds(window.getBounds());
+    const runtime = this.getOrCreateDockRuntimeState(bookId, bounds);
+    const workArea = screen.getDisplayMatching(bounds).workArea;
+    const dockEdge = detectDockEdge(bounds, workArea, getDockDetectionThreshold(book.behavior.expandedGap));
+    const expandedBounds = this.getExpandedBookBounds(bounds, workArea, dockEdge, book.behavior.expandedGap);
+
+    if (dockEdge) {
+      const dockedBook = {
+        ...book,
+        windowState: {
+          ...book.windowState,
+          dockEdge
+        }
+      } satisfies TodoBook;
+      const visibleHandleBounds = this.getVisibleHandleBounds(dockedBook, expandedBounds, workArea);
+      const handleWindowBounds = this.getHandleWindowBounds(dockedBook, visibleHandleBounds, workArea);
+      runtime.settledDockEdge = dockEdge;
+      runtime.settledExpandedBounds = expandedBounds;
+      runtime.visibleHandleBounds = visibleHandleBounds;
+      runtime.handleWindowBounds = handleWindowBounds;
+      runtime.liveBounds = expandedBounds;
+      runtime.visualState = 'expanded';
+      runtime.interactionUntil = Date.now() + WINDOW_DOCK_INTERACTION_DEBOUNCE_MS;
+      this.applyWindowBounds(bookId, window, expandedBounds);
+      this.logDockEvent(bookId, 'finalize-docked', {
+        dockEdge,
+        liveBounds: bounds,
+        expandedBounds,
+        visibleHandleBounds,
+        handleWindowBounds
+      });
+    } else {
+      runtime.settledDockEdge = null;
+      runtime.settledExpandedBounds = null;
+      runtime.visibleHandleBounds = null;
+      runtime.handleWindowBounds = null;
+      runtime.visualState = 'expanded';
+      this.logDockEvent(bookId, 'finalize-undocked', {
+        liveBounds: bounds
+      });
+    }
+
+    book.windowState.bounds = expandedBounds;
+    book.windowState.lastExpandedBounds = expandedBounds;
+    book.windowState.lastHandleBounds = runtime.visibleHandleBounds;
+    book.windowState.dockEdge = dockEdge;
+    book.windowState.collapsed = false;
+    book.windowState.isOpen = true;
+    book.updatedAt = new Date().toISOString();
+
+    if (!dockEdge) {
+      this.clearCollapseTimer(bookId);
+      this.hoverStickyUntil.delete(bookId);
+    }
+
+    const next = await this.repository.upsertBook(book);
+    this.syncWindow(book, 'passive');
+    this.broadcast(next);
   }
 
   private getVisibleHandleBounds(
@@ -663,68 +967,148 @@ export class WindowManager {
     expandedBounds: Electron.Rectangle,
     workArea: Electron.Rectangle
   ): Electron.Rectangle {
+    const dockEdge = book.windowState.dockEdge ?? getClosestDockEdge(expandedBounds, workArea);
     return getCollapsedBounds(
       expandedBounds,
       workArea,
-      book.windowState.dockEdge ?? getClosestDockEdge(expandedBounds, workArea),
+      dockEdge,
       {
         gap: book.behavior.expandedGap,
-        peekThickness: book.behavior.edgePeekThickness,
-        handleLength: book.behavior.handleLength
+        peekThickness: this.getVisibleHandleThickness(book),
+        handleLength: book.behavior.handleLength,
+        rightOffsetPx: dockEdge === 'right' ? book.behavior.rightHandleOffsetPx ?? 0 : 0
       }
     );
   }
 
+  private getHandleWindowBounds(
+    book: TodoBook,
+    visibleBounds: Electron.Rectangle,
+    workArea: Electron.Rectangle
+  ): Electron.Rectangle {
+    const dockEdge = book.windowState.dockEdge ?? getClosestDockEdge(visibleBounds, workArea);
+    return getCoreHandleWindowBounds(visibleBounds, workArea, dockEdge, this.getHandleHitThickness(book));
+  }
+
   private getHandleHoverBounds(
+    book: TodoBook,
     visibleBounds: Electron.Rectangle,
     dockEdge: NonNullable<TodoBook['windowState']['dockEdge']>,
     workArea: Electron.Rectangle
   ): Electron.Rectangle {
+    const interactionBounds = getCoreHandleInteractionBounds(
+      visibleBounds,
+      dockEdge,
+      this.getHandleTrackThickness(book),
+      this.getHandleTriggerDistance(book)
+    );
     const isVertical = dockEdge === 'left' || dockEdge === 'right';
-    const width = isVertical
-      ? Math.max(visibleBounds.width, HANDLE_HIT_THICKNESS)
-      : Math.min(workArea.width, visibleBounds.width + HANDLE_HIT_LENGTH_PADDING * 2);
-    const height = isVertical
-      ? Math.min(workArea.height, visibleBounds.height + HANDLE_HIT_LENGTH_PADDING * 2)
-      : Math.max(visibleBounds.height, HANDLE_HIT_THICKNESS);
-    const centeredX = visibleBounds.x - Math.max(0, Math.floor((width - visibleBounds.width) / 2));
-    const centeredY = visibleBounds.y - Math.max(0, Math.floor((height - visibleBounds.height) / 2));
+
+    if (isVertical) {
+      const height = Math.min(workArea.height, interactionBounds.height + HANDLE_HIT_LENGTH_PADDING * 2);
+      const centeredY = interactionBounds.y - Math.max(0, Math.floor((height - interactionBounds.height) / 2));
+      const clampedY = Math.min(Math.max(centeredY, workArea.y), workArea.y + workArea.height - height);
+      return {
+        ...interactionBounds,
+        y: clampedY,
+        height
+      };
+    }
+
+    const width = Math.min(workArea.width, interactionBounds.width + HANDLE_HIT_LENGTH_PADDING * 2);
+    const centeredX = interactionBounds.x - Math.max(0, Math.floor((width - interactionBounds.width) / 2));
     const clampedX = Math.min(Math.max(centeredX, workArea.x), workArea.x + workArea.width - width);
-    const clampedY = Math.min(Math.max(centeredY, workArea.y), workArea.y + workArea.height - height);
-
-    if (dockEdge === 'left') {
-      return {
-        x: visibleBounds.x,
-        y: clampedY,
-        width,
-        height
-      };
-    }
-
-    if (dockEdge === 'right') {
-      return {
-        x: visibleBounds.x + visibleBounds.width - width,
-        y: clampedY,
-        width,
-        height
-      };
-    }
-
-    if (dockEdge === 'top') {
-      return {
-        x: clampedX,
-        y: visibleBounds.y,
-        width,
-        height
-      };
-    }
-
     return {
+      ...interactionBounds,
       x: clampedX,
-      y: visibleBounds.y + visibleBounds.height - height,
-      width,
-      height
+      width
     };
+  }
+
+  private getExpandedHoverZone(
+    expandedBounds: Electron.Rectangle,
+    handleHoverBounds: Electron.Rectangle
+  ): Electron.Rectangle {
+    const bookHoverBounds = inflateRect(expandedBounds, 18);
+    const left = Math.min(bookHoverBounds.x, handleHoverBounds.x);
+    const top = Math.min(bookHoverBounds.y, handleHoverBounds.y);
+    const right = Math.max(bookHoverBounds.x + bookHoverBounds.width, handleHoverBounds.x + handleHoverBounds.width);
+    const bottom = Math.max(bookHoverBounds.y + bookHoverBounds.height, handleHoverBounds.y + handleHoverBounds.height);
+    return {
+      x: left,
+      y: top,
+      width: right - left,
+      height: bottom - top
+    };
+  }
+
+  private getVisibleHandleThickness(book: TodoBook): number {
+    return resolveHandleVisibleThickness(book.behavior.edgePeekThickness);
+  }
+
+  private getHandleTrackThickness(book: TodoBook): number {
+    return resolveHandleTrackThickness(book.behavior.edgePeekThickness);
+  }
+
+  private getHandleTriggerDistance(book: TodoBook): number {
+    return resolveHandleTriggerDistance(book.behavior.edgeTriggerDistance);
+  }
+
+  private getHandleHitThickness(book: TodoBook): number {
+    return this.getVisibleHandleThickness(book) + this.getHandleTriggerDistance(book);
+  }
+
+  private getOrCreateDockRuntimeState(bookId: string, liveBounds: Electron.Rectangle): DockRuntimeState {
+    const existing = this.dockRuntimeStates.get(bookId);
+    if (existing) {
+      existing.liveBounds = liveBounds;
+      return existing;
+    }
+
+    const created: DockRuntimeState = {
+      liveBounds,
+      settledDockEdge: null,
+      settledExpandedBounds: null,
+      visibleHandleBounds: null,
+      handleWindowBounds: null,
+      visualState: 'expanded',
+      interactionUntil: 0,
+      collapseTimer: null,
+      settleTimer: null
+    };
+    this.dockRuntimeStates.set(bookId, created);
+    return created;
+  }
+
+  private logDockEvent(bookId: string, phase: string, payload: Record<string, unknown>): void {
+    console.log(
+      '[todobook:dock]',
+      JSON.stringify({
+        at: new Date().toISOString(),
+        bookId,
+        phase,
+        ...payload
+      })
+    );
+  }
+
+  private refreshVisibleWindowZOrder(
+    book: TodoBook,
+    pair: BookWindowPair,
+    visibleWindow: 'book' | 'handle'
+  ): void {
+    if (process.platform !== 'win32') {
+      return;
+    }
+
+    if (visibleWindow === 'handle') {
+      pair.handle.moveTop();
+      return;
+    }
+
+    if (book.appearance.alwaysOnTop) {
+      pair.book.moveTop();
+    }
   }
 
   private normalizeManagerBounds(bounds: Electron.Rectangle): Electron.Rectangle {
@@ -761,6 +1145,39 @@ export class WindowManager {
     return this.normalizeBookBounds(getExpandedBounds(normalizedBounds, workArea, dockEdge, gap));
   }
 
+  private hydrateBookWindowState(book: TodoBook): TodoBook {
+    const pair = this.bookWindows.get(book.id);
+    const runtime = this.dockRuntimeStates.get(book.id);
+    const runtimeVisualState = runtime?.visualState ?? (book.windowState.collapsed ? 'collapsed' : 'expanded');
+    const baseBounds = runtimeVisualState === 'collapsed'
+      ? runtime?.settledExpandedBounds ?? this.normalizeBookBounds(book.windowState.lastExpandedBounds)
+      : pair && !pair.book.isDestroyed()
+        ? this.normalizeBookBounds(pair.book.getBounds())
+        : this.normalizeBookBounds(book.windowState.lastExpandedBounds);
+    const dockEdge = book.windowState.dockEdge;
+    const workArea = screen.getDisplayMatching(baseBounds).workArea;
+    const expandedBounds = this.getExpandedBookBounds(baseBounds, workArea, dockEdge, book.behavior.expandedGap);
+    const bookForHandle = dockEdge
+      ? {
+          ...book,
+          windowState: {
+            ...book.windowState,
+            dockEdge
+          }
+        }
+      : book;
+
+    return {
+      ...book,
+      windowState: {
+        ...book.windowState,
+        bounds: expandedBounds,
+        lastExpandedBounds: expandedBounds,
+        lastHandleBounds: dockEdge ? this.getVisibleHandleBounds(bookForHandle, expandedBounds, workArea) : null
+      }
+    };
+  }
+
   private sameBounds(left: Electron.Rectangle, right: Electron.Rectangle): boolean {
     return (
       left.x === right.x &&
@@ -771,7 +1188,7 @@ export class WindowManager {
   }
 
   private closeBookWindows(bookId: string): void {
-    this.clearCollapseTimer(bookId);
+    this.clearDockRuntimeState(bookId);
     const pair = this.bookWindows.get(bookId);
     if (!pair) {
       return;
@@ -796,6 +1213,14 @@ export class WindowManager {
     for (const pair of this.bookWindows.values()) {
       pair.book.webContents.send('todobook:state', snapshot);
       pair.handle.webContents.send('todobook:state', snapshot);
+    }
+  }
+
+  broadcastUpdateStatus(status: UpdateStatus): void {
+    this.managerWindow?.webContents.send('todobook:update-status', status);
+    for (const pair of this.bookWindows.values()) {
+      pair.book.webContents.send('todobook:update-status', status);
+      pair.handle.webContents.send('todobook:update-status', status);
     }
   }
 }

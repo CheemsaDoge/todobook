@@ -1,0 +1,25 @@
+{
+  "name": "todobook-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "postinstall": "node ./scripts/ensure-electron.mjs",
+    "dev": "node ./scripts/dev.mjs",
+    "build": "node ./scripts/build-all.mjs",
+    "release": "node ./scripts/package-release.mjs",
+    "test": "vitest run",
+    "typecheck": "node ./scripts/typecheck-all.mjs"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1",
+    "electron": "^42.2.0",
+    "esbuild": "^0.27.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.8"
+  }
+}

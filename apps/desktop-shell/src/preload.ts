@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { AppSnapshot, LaunchContext, TaskItem, TodoBook } from '@todobook/core';
+import type { AppSnapshot, LaunchContext, TaskItem, TodoBook, UpdateStatus } from '@todobook/core';
 
 type Unsubscribe = () => void;
 
@@ -20,6 +20,20 @@ const api = {
   importBundle: (): Promise<AppSnapshot | null> => ipcRenderer.invoke('todobook:import-bundle'),
   copyText: (text: string): Promise<void> => ipcRenderer.invoke('todobook:copy-text', text),
   copyTask: (task: TaskItem): Promise<void> => ipcRenderer.invoke('todobook:copy-task', task),
+  setLaunchAtLogin: (enabled: boolean): Promise<AppSnapshot> => ipcRenderer.invoke('todobook:set-launch-at-login', enabled),
+  setUpdatePreferences: (preferences: {
+    autoCheckUpdates: boolean;
+    autoInstallUpdates: boolean;
+    updateManifestUrl: string;
+  }): Promise<AppSnapshot> => ipcRenderer.invoke('todobook:set-update-preferences', preferences),
+  getUpdateStatus: (): Promise<UpdateStatus> => ipcRenderer.invoke('todobook:get-update-status'),
+  checkForUpdates: (): Promise<UpdateStatus> => ipcRenderer.invoke('todobook:check-for-updates'),
+  installUpdate: (): Promise<UpdateStatus> => ipcRenderer.invoke('todobook:install-update'),
+  onUpdateStatus(callback: (status: UpdateStatus) => void): Unsubscribe {
+    const listener = (_event: unknown, status: UpdateStatus) => callback(status);
+    ipcRenderer.on('todobook:update-status', listener);
+    return () => ipcRenderer.removeListener('todobook:update-status', listener);
+  },
   showManager: (): Promise<void> => ipcRenderer.invoke('todobook:show-manager'),
   hideManager: (): Promise<void> => ipcRenderer.invoke('todobook:hide-manager'),
   showBook: (bookId: string): Promise<AppSnapshot> => ipcRenderer.invoke('todobook:show-book', bookId),
